@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-qtts - Qwen3-TTS Command Line Interface
+qtts - Qwen3-TTS Command Line Interface (CPU-only)
 
-A simple CLI for generating speech using Qwen3-TTS models locally.
-Supports voice cloning, preset voices, and voice design.
+Minimal, production-grade CLI for generating speech using Qwen3-TTS models on CPU.
+Supports voice cloning, preset voices, and voice design modes.
 """
 
+import gc
 import os
 import sys
+import signal
 from pathlib import Path
 from typing import Optional
 
@@ -17,325 +19,243 @@ import soundfile as sf
 from pydub import AudioSegment
 
 
-# Model cache to avoid reloading
+# Global model cache — avoids redundant reloads across calls in the same process
 _model_cache = {}
 
-
-def get_device():
-    """Determine the best available device."""
-    if torch.cuda.is_available():
-        return "cuda:0"
-    elif torch.backends.mps.is_available():
-        return "mps"
-    else:
-        return "cpu"
+# Hard timeout (seconds) for the entire generation process to prevent hangs
+GENERATION_TIMEOUT = 2700
 
 
-def load_model(model_name: str, device: str):
-    """Load a Qwen3-TTS model with caching."""
-    cache_key = f"{model_name}_{device}"
-    
-    if cache_key in _model_cache:
-        return _model_cache[cache_key]
-    
-    click.echo(f"Loading model: {model_name}...")
-    click.echo(f"Device: {device}")
-    
+def _timeout_handler(signum, frame):
+    """Signal handler that raises on SIGALRM to kill stuck generation."""
+    raise TimeoutError("Generation exceeded timeout — aborting.")
+
+
+def load_model(model_name: str):
+    """
+    Load a Qwen3-TTS model onto CPU with caching.
+    Uses float32 and eager attention — the only viable options for CPU inference.
+    """
+    if model_name in _model_cache:
+        return _model_cache[model_name]
+
+    click.echo(f"Loading model: {model_name} (CPU, float32)...")
+
     try:
         from qwen_tts import Qwen3TTSModel
-        
-        # Determine dtype based on device
-        if device == "cpu":
-            dtype = torch.float32
-            attn_impl = "eager"
-        else:
-            dtype = torch.bfloat16
-            # Try flash attention, fallback to eager if not available
-            try:
-                attn_impl = "flash_attention_2"
-            except:
-                attn_impl = "eager"
-        
+
         model = Qwen3TTSModel.from_pretrained(
             model_name,
-            device_map=device,
-            dtype=dtype,
-            attn_implementation=attn_impl,
+            device_map="cpu",
+            dtype=torch.float32,
+            attn_implementation="eager",
         )
-        
-        _model_cache[cache_key] = model
-        click.echo("Model loaded successfully!")
+        _model_cache[model_name] = model
+        click.echo("Model loaded successfully.")
         return model
-        
-    except Exception as e:
-        click.echo(f"Error loading model: {e}", err=True)
+
+    except ImportError:
+        click.echo("Error: qwen_tts package not installed.", err=True)
         sys.exit(1)
+    except Exception as exc:
+        click.echo(f"Error loading model: {exc}", err=True)
+        # Free any partial allocation before exiting
+        gc.collect()
+        sys.exit(1)
+
+
+def generate_speech(mode, text, language, model_path, ref_audio=None, ref_text=None,
+                    speaker="Vivian", instruct=None):
+    """
+    Unified generation entry point for all three modes.
+    Returns (wav_data, sample_rate) on success; exits on failure.
+    """
+    # Resolve default model per mode
+    defaults = {
+        "clone":  "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+        "custom": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+        "design": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+    }
+    model_name = model_path or defaults[mode]
+    model = load_model(model_name)
+
+    try:
+        if mode == "clone":
+            wavs, sr = model.generate_voice_clone(
+                text=text, language=language,
+                ref_audio=ref_audio, ref_text=ref_text,
+            )
+        elif mode == "custom":
+            wavs, sr = model.generate_custom_voice(
+                text=text, language=language,
+                speaker=speaker, instruct=instruct or "",
+            )
+        else:  # design
+            wavs, sr = model.generate_voice_design(
+                text=text, language=language,
+                instruct=instruct,
+            )
+        return wavs[0], sr
+
+    except Exception as exc:
+        click.echo(f"Error during generation: {exc}", err=True)
+        gc.collect()
+        sys.exit(1)
+
+
+def apply_speed(in_wav: str, out_wav: str, speed_percent: int):
+    """
+    Adjust playback speed via frame-rate manipulation.
+    speed_percent: 100 = unchanged, <100 = slower, >100 = faster.
+    Approximately preserves pitch by restoring the original frame rate.
+    """
+    # No-op shortcut — just move the file
+    if speed_percent == 100:
+        if in_wav != out_wav:
+            os.replace(in_wav, out_wav)
+        return
+
+    if speed_percent <= 0:
+        raise ValueError("speed_percent must be > 0")
+
+    factor = speed_percent / 100.0
+    sound = AudioSegment.from_wav(in_wav)
+
+    # Alter speed by changing the frame rate, then restore to preserve pitch
+    altered = sound._spawn(sound.raw_data, overrides={
+        "frame_rate": int(sound.frame_rate * factor)
+    })
+    altered.set_frame_rate(sound.frame_rate).export(out_wav, format="wav")
 
 
 def save_as_mp3(wav_path: str, mp3_path: str):
-    """Convert WAV to MP3."""
+    """Convert a WAV file to 192 kbps MP3 and remove the source WAV."""
     try:
-        audio = AudioSegment.from_wav(wav_path)
-        audio.export(mp3_path, format="mp3", bitrate="192k")
-        # Clean up temporary WAV file
+        AudioSegment.from_wav(wav_path).export(mp3_path, format="mp3", bitrate="192k")
         os.remove(wav_path)
-    except Exception as e:
-        click.echo(f"Warning: Could not convert to MP3: {e}", err=True)
-        click.echo(f"WAV file saved at: {wav_path}")
+    except Exception as exc:
+        click.echo(f"Warning: MP3 conversion failed ({exc}). WAV kept at: {wav_path}", err=True)
 
 
-def generate_clone_mode(
-    text: str,
-    ref_audio: str,
-    ref_text: str,
-    language: str,
-    device: str,
-    model_path: Optional[str] = None
-):
-    """Generate speech using voice cloning."""
-    model_name = model_path or "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
-    model = load_model(model_name, device)
-    
-    click.echo(f"Generating speech with voice cloning...")
-    click.echo(f"Reference audio: {ref_audio}")
-    
-    try:
-        wavs, sr = model.generate_voice_clone(
-            text=text,
-            language=language,
-            ref_audio=ref_audio,
-            ref_text=ref_text,
-        )
-        return wavs[0], sr
-    except Exception as e:
-        click.echo(f"Error during generation: {e}", err=True)
-        sys.exit(1)
-
-
-def generate_custom_mode(
-    text: str,
-    speaker: str,
-    language: str,
-    instruct: Optional[str],
-    device: str,
-    model_path: Optional[str] = None
-):
-    """Generate speech using preset custom voices."""
-    model_name = model_path or "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
-    model = load_model(model_name, device)
-    
-    click.echo(f"Generating speech with custom voice: {speaker}")
-    
-    try:
-        wavs, sr = model.generate_custom_voice(
-            text=text,
-            language=language,
-            speaker=speaker,
-            instruct=instruct or "",
-        )
-        return wavs[0], sr
-    except Exception as e:
-        click.echo(f"Error during generation: {e}", err=True)
-        sys.exit(1)
-
-
-def generate_design_mode(
-    text: str,
-    instruct: str,
-    language: str,
-    device: str,
-    model_path: Optional[str] = None
-):
-    """Generate speech using voice design from description."""
-    model_name = model_path or "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
-    model = load_model(model_name, device)
-    
-    click.echo(f"Generating speech with voice design...")
-    click.echo(f"Voice description: {instruct}")
-    
-    try:
-        wavs, sr = model.generate_voice_design(
-            text=text,
-            language=language,
-            instruct=instruct,
-        )
-        return wavs[0], sr
-    except Exception as e:
-        click.echo(f"Error during generation: {e}", err=True)
-        sys.exit(1)
-
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 
 @click.command()
-@click.argument('text', type=str, required=False)
-@click.option(
-    '-o', '--output',
-    default='output.mp3',
-    help='Output MP3 file path (default: output.mp3)'
-)
-@click.option(
-    '-m', '--mode',
-    type=click.Choice(['clone', 'custom', 'design'], case_sensitive=False),
-    default='custom',
-    help='Generation mode: clone (voice cloning), custom (preset voices), or design (voice description)'
-)
-@click.option(
-    '-l', '--language',
-    default='Auto',
-    help='Target language (Auto, Chinese, English, Japanese, Korean, German, French, Russian, Portuguese, Spanish, Italian)'
-)
-@click.option(
-    '--ref-audio',
-    help='Reference audio file/URL for voice cloning (required for clone mode)'
-)
-@click.option(
-    '--ref-text',
-    help='Transcript of reference audio (required for clone mode)'
-)
-@click.option(
-    '-s', '--speaker',
-    default='Vivian',
-    help='Preset speaker name for custom mode (Vivian, Serena, Uncle_Fu, Dylan, Eric, Ryan, Aiden, Ono_Anna, Sohee)'
-)
-@click.option(
-    '-i', '--instruct',
-    help='Instruction for tone/emotion control or voice design description'
-)
-@click.option(
-    '--model',
-    help='Custom model path or HuggingFace model ID'
-)
-@click.option(
-    '--device',
-    help='Device to use (cuda:0, cpu, mps). Auto-detected if not specified.'
-)
-@click.option(
-    '--list-speakers',
-    is_flag=True,
-    help='List available preset speakers'
-)
-@click.option(
-    '--list-languages',
-    is_flag=True,
-    help='List supported languages'
-)
-def main(
-    text: str,
-    output: str,
-    mode: str,
-    language: str,
-    ref_audio: Optional[str],
-    ref_text: Optional[str],
-    speaker: str,
-    instruct: Optional[str],
-    model: Optional[str],
-    device: Optional[str],
-    list_speakers: bool,
-    list_languages: bool
-):
+@click.argument("text", type=str, required=False)
+@click.option("-o", "--output", default="output.mp3", help="Output file path (default: output.mp3)")
+@click.option("-m", "--mode", type=click.Choice(["clone", "custom", "design"], case_sensitive=False),
+              default="custom", help="Generation mode")
+@click.option("-l", "--language", default="Auto", help="Target language")
+@click.option("--ref-audio", help="Reference audio for clone mode")
+@click.option("--ref-text", help="Transcript of reference audio for clone mode")
+@click.option("-s", "--speaker", default="Vivian", help="Preset speaker for custom mode")
+@click.option("-i", "--instruct", help="Tone/emotion instruction or voice-design description")
+@click.option("--model", help="Custom model path or HuggingFace ID")
+@click.option("--speed", default=100, type=int, help="Speed in percent (100 = normal)")
+@click.option("--list-speakers", is_flag=True, help="List available preset speakers")
+@click.option("--list-languages", is_flag=True, help="List supported languages")
+def main(text, output, mode, language, ref_audio, ref_text, speaker, instruct,
+         model, speed, list_speakers, list_languages):
     """
-    qtts - Generate speech from text using Qwen3-TTS
-    
+    qtts — Generate speech from text using Qwen3-TTS (CPU-only).
+
+    \b
     Examples:
-    
-    \b
-    # Use preset voice (default mode)
-    qtts "Hello world" -s Vivian -l English
-    
-    \b
-    # Add emotion control
-    qtts "I'm so excited!" -s Ryan -i "Very happy and energetic"
-    
-    \b
-    # Voice cloning
-    qtts "Hello world" -m clone --ref-audio voice.wav --ref-text "reference text"
-    
-    \b
-    # Voice design
-    qtts "Hello" -m design -i "Young male voice, cheerful tone"
+      qtts "Hello world" -s Vivian -l English
+      qtts "Hello world" --speed 90
+      qtts "Hello" -m clone --ref-audio voice.wav --ref-text "ref text"
+      qtts "Hello" -m design -i "Young male, cheerful"
     """
-    
-    # Handle list options
+
+    # -- Informational flags (no generation needed) --
     if list_speakers:
-        click.echo("Available speakers for custom mode:")
-        click.echo("  Vivian       - Bright, slightly edgy young female (Chinese)")
-        click.echo("  Serena       - Warm, gentle young female (Chinese)")
-        click.echo("  Uncle_Fu     - Seasoned male, low, mellow timbre (Chinese)")
-        click.echo("  Dylan        - Youthful Beijing male, clear (Chinese - Beijing)")
-        click.echo("  Eric         - Lively Chengdu male, husky (Chinese - Sichuan)")
-        click.echo("  Ryan         - Dynamic male, strong rhythmic drive (English)")
-        click.echo("  Aiden        - Sunny American male, clear midrange (English)")
-        click.echo("  Ono_Anna     - Playful Japanese female, light (Japanese)")
-        click.echo("  Sohee        - Warm Korean female, rich emotion (Korean)")
+        click.echo("Available speakers: Vivian, Serena, Uncle_Fu, Dylan, "
+                    "Eric, Ryan, Aiden, Ono_Anna, Sohee")
         return
-    
+
     if list_languages:
-        click.echo("Supported languages:")
-        click.echo("  Auto, Chinese, English, Japanese, Korean,")
-        click.echo("  German, French, Russian, Portuguese, Spanish, Italian")
+        click.echo("Supported languages: Auto, Chinese, English, Japanese, Korean, "
+                    "German, French, Russian, Portuguese, Spanish, Italian")
         return
-    
-    # Require text argument if not using list options
+
+    # -- Input validation --
     if not text:
-        click.echo("Error: TEXT argument is required", err=True)
-        click.echo("Try 'qtts --help' for help.", err=True)
+        click.echo("Error: TEXT argument is required.", err=True)
         sys.exit(1)
-    
-    # Validate mode-specific requirements
-    if mode == 'clone':
-        if not ref_audio or not ref_text:
-            click.echo("Error: clone mode requires --ref-audio and --ref-text", err=True)
-            sys.exit(1)
-    
-    if mode == 'design':
-        if not instruct:
-            click.echo("Error: design mode requires --instruct (voice description)", err=True)
-            sys.exit(1)
-    
-    # Determine device
-    if device is None:
-        device = get_device()
-    
-    click.echo(f"=== Qwen3-TTS Speech Generation ===")
-    click.echo(f"Mode: {mode}")
-    click.echo(f"Text: {text}")
-    click.echo(f"Language: {language}")
-    click.echo("")
-    
-    # Generate speech based on mode
-    if mode == 'clone':
-        wav_data, sample_rate = generate_clone_mode(
-            text, ref_audio, ref_text, language, device, model
-        )
-    elif mode == 'custom':
-        wav_data, sample_rate = generate_custom_mode(
-            text, speaker, language, instruct, device, model
-        )
-    elif mode == 'design':
-        wav_data, sample_rate = generate_design_mode(
-            text, instruct, language, device, model
-        )
-    else:
-        click.echo(f"Unknown mode: {mode}", err=True)
+
+    if mode == "clone" and (not ref_audio or not ref_text):
+        click.echo("Error: clone mode requires --ref-audio and --ref-text.", err=True)
         sys.exit(1)
-    
-    # Save as WAV first
-    output_path = Path(output)
-    temp_wav = output_path.with_suffix('.wav')
-    
-    click.echo(f"\nSaving audio...")
-    sf.write(str(temp_wav), wav_data, sample_rate)
-    
-    # Convert to MP3
-    if output_path.suffix.lower() == '.mp3':
-        click.echo(f"Converting to MP3...")
-        save_as_mp3(str(temp_wav), str(output_path))
-        click.echo(f"\n✓ Success! Audio saved to: {output_path}")
-    else:
-        # Keep as WAV if output extension is not .mp3
-        if temp_wav != output_path:
-            os.rename(temp_wav, output_path)
-        click.echo(f"\n✓ Success! Audio saved to: {output_path}")
+
+    if mode == "design" and not instruct:
+        click.echo("Error: design mode requires --instruct.", err=True)
+        sys.exit(1)
+
+    if speed <= 0:
+        click.echo("Error: --speed must be > 0.", err=True)
+        sys.exit(1)
+
+    click.echo(f"=== qtts | mode={mode} | speed={speed}% | device=cpu ===")
+
+    # -- Set a hard timeout (POSIX only) to kill stuck inference --
+    prev_handler = None
+    try:
+        prev_handler = signal.signal(signal.SIGALRM, _timeout_handler)
+        signal.alarm(GENERATION_TIMEOUT)
+    except (AttributeError, OSError):
+        pass  # SIGALRM not available on this platform — skip
+
+    try:
+        # Generate audio
+        wav_data, sample_rate = generate_speech(
+            mode, text, language, model,
+            ref_audio=ref_audio, ref_text=ref_text,
+            speaker=speaker, instruct=instruct,
+        )
+
+        # Write raw WAV
+        output_path = Path(output)
+        tmp_wav = output_path.with_suffix(".tmp.wav")
+        sf.write(str(tmp_wav), wav_data, sample_rate)
+
+        # Apply speed adjustment
+        processed_wav = output_path.with_suffix(".speed.wav")
+        try:
+            apply_speed(str(tmp_wav), str(processed_wav), speed)
+        finally:
+            # Always clean up the raw temp file
+            if tmp_wav.exists():
+                try:
+                    os.remove(tmp_wav)
+                except OSError:
+                    pass
+
+        # Final output: convert to MP3 or keep WAV
+        if output_path.suffix.lower() == ".mp3":
+            save_as_mp3(str(processed_wav), str(output_path))
+        else:
+            if processed_wav != output_path:
+                os.replace(str(processed_wav), str(output_path))
+
+        click.echo(f"✓ Audio saved to: {output_path}")
+
+    except TimeoutError:
+        click.echo("Error: generation timed out.", err=True)
+        sys.exit(1)
+    except Exception as exc:
+        click.echo(f"Unexpected error: {exc}", err=True)
+        sys.exit(1)
+    finally:
+        # Cancel alarm and restore previous handler
+        try:
+            signal.alarm(0)
+            if prev_handler is not None:
+                signal.signal(signal.SIGALRM, prev_handler)
+        except (AttributeError, OSError):
+            pass
+        gc.collect()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
